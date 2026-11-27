@@ -1,0 +1,141 @@
+---
+- name: Show detected platform
+  ansible.builtin.debug:
+    msg: >-
+      {{ ansible_system_vendor | default('unknown') }} {{ ansible_product_name | default('') }}
+      | {{ ansible_distribution | default('') }} {{ ansible_distribution_version | default('') }}
+      | virtualization: {{ ansible_virtualization_role | default('n/a') }}/{{ ansible_virtualization_type | default('n/a') }}
+
+- name: Install generic triage tools (Debian/Ubuntu)
+  ansible.builtin.apt:
+    name: "{{ hwtriage_packages_debian }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+  when:
+    - hwtriage_install_deps | bool
+    - ansible_os_family == 'Debian'
+
+- name: Install turbostat for the running kernel (Debian/Ubuntu, best effort)
+  ansible.builtin.apt:
+    name:
+      - linux-tools-common
+      - "linux-tools-{{ ansible_kernel }}"
+    state: present
+  register: hwtriage_turbostat_install
+  failed_when: false
+  when:
+    - hwtriage_install_deps | bool
+    - hwtriage_install_turbostat | bool
+    - ansible_os_family == 'Debian'
+    - ansible_virtualization_role | default('host') != 'guest'
+
+- name: Report turbostat install problems
+  ansible.builtin.debug:
+    msg: "turbostat not installed ({{ hwtriage_turbostat_install.msg | default('unknown error') }}); frequency throttling check will use cpufreq only"
+  when:
+    - hwtriage_turbostat_install is defined
+    - hwtriage_turbostat_install.failed | default(false)
+
+- name: Install generic triage tools (RHEL family, best effort)
+  ansible.builtin.dnf:
+    name: "{{ hwtriage_packages_redhat }}"
+    state: present
+  register: hwtriage_dnf_install
+  failed_when: false
+  when:
+    - hwtriage_install_deps | bool
+    - ansible_os_family == 'RedHat'
+
+- name: Copy triage script
+  ansible.builtin.copy:
+    src: "{{ hwtriage_script_src }}"
+    dest: "{{ hwtriage_remote_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Run hardware triage (read-only)
+  ansible.builtin.command:
+    argv: >-
+      {{ [hwtriage_remote_path, '-q',
+          '-o', hwtriage_remote_report_dir,
+          '-s', hwtriage_sample_seconds | string,
+          '-H', hwtriage_log_hours | string,
+          '-d', hwtriage_sel_days | string]
+         + (['-p'] if hwtriage_perf | bool else [])
+         + ([] if hwtriage_allow_modprobe | bool else ['-n'])
+         + hwtriage_extra_args }}
+  register: hwtriage_run
+  changed_when: false
+  failed_when: hwtriage_run.rc not in [0, 1, 2]
+  timeout: "{{ hwtriage_timeout }}"
+
+- name: Parse triage result
+  ansible.builtin.set_fact:
+    hwtriage_status: "{{ (hwtriage_run.stdout | regex_search('status=(\\S+)', '\\1') or ['UNKNOWN']) | first }}"
+    hwtriage_vendor: "{{ (hwtriage_run.stdout | regex_search('vendor=(\\S+)', '\\1') or ['unknown']) | first }}"
+    hwtriage_report: "{{ (hwtriage_run.stdout | regex_search('report=(\\S+)', '\\1') or ['']) | first }}"
+
+- name: Read findings from the report
+  ansible.builtin.command:
+    argv: [grep, -E, '^  \[(FAIL|WARN)\]', "{{ hwtriage_report }}"]
+  register: hwtriage_grep
+  changed_when: false
+  failed_when: hwtriage_grep.rc > 1
+  when: hwtriage_report | length > 0
+
+- name: Store findings
+  ansible.builtin.set_fact:
+    hwtriage_findings: "{{ hwtriage_grep.stdout_lines | default([]) | map('trim') | list }}"
+
+- name: Fetch report to controller
+  ansible.builtin.fetch:
+    src: "{{ hwtriage_report }}"
+    dest: "{{ hwtriage_local_report_dir }}/{{ inventory_hostname }}/"
+    flat: true
+  when: hwtriage_report | length > 0
+
+- name: Show findings for this host
+  ansible.builtin.debug:
+    msg: "{{ [inventory_hostname ~ ' (' ~ hwtriage_vendor ~ '): ' ~ hwtriage_status] + hwtriage_findings }}"
+  when: hwtriage_status != 'OK'
+
+- name: Build fleet summary
+  ansible.builtin.set_fact:
+    hwtriage_summary: |-
+      {% set order = ['FAIL', 'WARN', 'UNKNOWN', 'NO RESULT', 'OK'] %}
+      {% for st in order %}
+      {% for h in ansible_play_hosts_all | sort %}
+      {% set hs = hostvars[h].hwtriage_status | default('NO RESULT') %}
+      {% if hs == st %}
+      {% set first = hostvars[h].hwtriage_findings | default([]) | first | default('') %}
+      {{ '%-6s %-40s %-10s %s' | format(hs, h, hostvars[h].hwtriage_vendor | default('-'), first[:110]) }}
+      {% endif %}
+      {% endfor %}
+      {% endfor %}
+  run_once: true
+  delegate_to: localhost
+  delegate_facts: false
+  become: false
+
+- name: Fleet summary (FAIL/WARN first; NO RESULT = unreachable or task failed)
+  ansible.builtin.debug:
+    msg: "{{ hwtriage_summary.split('\n') | select | list }}"
+  run_once: true
+
+- name: Write fleet summary on controller
+  ansible.builtin.copy:
+    content: "{{ hwtriage_summary }}\n"
+    dest: "{{ hwtriage_local_report_dir }}/summary-{{ now(fmt='%Y%m%d-%H%M%S') }}.txt"
+    mode: "0644"
+  run_once: true
+  delegate_to: localhost
+  become: false
+
+- name: Fail if any host reached the configured level (hwtriage_fail_on)
+  ansible.builtin.fail:
+    msg: "{{ inventory_hostname }} hardware triage status {{ hwtriage_status }}"
+  when: >-
+    (hwtriage_fail_on == 'fail' and hwtriage_status == 'FAIL') or
+    (hwtriage_fail_on == 'warn' and hwtriage_status in ['WARN', 'FAIL'])

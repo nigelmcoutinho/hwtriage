@@ -1,0 +1,11 @@
+---
+# Read-only hardware triage across a fleet.
+#   ansible-playbook hwtriage.yml                       # all hosts in group 'hwtriage'
+#   ansible-playbook hwtriage.yml -e target=hpe         # one inventory group
+#   ansible-playbook hwtriage.yml --limit db01,db02     # specific hosts
+- name: Hardware triage
+  hosts: "{{ target | default('hwtriage') }}"
+  become: true
+  gather_facts: true
+  roles:
+    - role: hwtriage
